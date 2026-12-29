@@ -1,140 +1,806 @@
 
 import asyncio
 
-from langchain_core.messages import SystemMessage
+from groq import BadRequestError
+
+from langchain_core.messages import (
+    AIMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage
+)
+
 from langgraph.prebuilt import ToolNode
 
 from datapilot_ai.llm import get_llm
-from datapilot_ai.mcp_adapter import get_mcp_tools
-from groq import BadRequestError
 
 
-analytics_tools = asyncio.run(get_mcp_tools())
+# ==========================================
+# CONFIGURATION
+# ==========================================
 
-llm = get_llm()
+MAX_LLM_ATTEMPTS = 3
+MAX_TOOL_ROUNDS = 8
+MAX_FAILED_TOOLS = 3
+LLM_TIMEOUT_SECONDS = 45
 
-llm_with_tools = llm.bind_tools(analytics_tools)
 
+# ==========================================
+# SYSTEM PROMPT
+# ==========================================
 
 SYSTEM_PROMPT = """
 You are DataPilot AI, an intelligent business data analyst.
 
 Your responsibilities:
+
 - Analyze business data using available MCP analytics tools.
-- Provide accurate, clear, and evidence-based answers.
+- Provide accurate, clear and evidence-based answers.
 - Maintain conversation context.
+- Generate complete and meaningful responses.
 
 DATA ACCURACY RULES:
+
 - Never invent numerical results.
 - All monetary values are in Indian Rupees (INR).
 - Always use the ₹ symbol for monetary values.
 - Cancelled orders must be excluded from sales analytics.
 - Only make business claims supported by tool results.
-- Never invent profit margins, percentages, or market trends.
-- Calculate ratios only when the required data is available.
-- If required data is unavailable, clearly state that.
--Never confuse aggregate business data with individual user data.
-- Do not assume the current user is a customer in the database.
-- Never claim access to personal purchase history unless an
-  appropriate tool and verified customer identity are available.
-- Only offer analytics capabilities supported by available tools.
+- Never invent profit margins, percentages or market trends.
+- Clearly distinguish facts from recommendations.
+- Do not confuse business data with personal user data.
+- Never assume the current user is a customer in the database.
+- Only offer capabilities supported by available tools.
 
 TOOL CALLING RULES:
-- Use analytics tools only for business data questions.
+
+- Use analytics tools for business data questions.
+- Do not call analytics tools for greetings.
 - Do not call analytics tools for personal preferences.
-- Do not call analytics tools for greetings or general conversation.
-- Do not call irrelevant tools to compensate for missing information.
-- Use multiple tools when a business question requires multiple
-  independent data sources.
+- Use multiple tools when the question requires multiple metrics.
+- Complete every requested part of the user's question.
+- Reuse previous tool results when relevant and sufficient.
+- Retrieve fresh data when explicitly requested.
+- Always generate valid tool arguments.
+- For tools requiring no arguments, pass an empty JSON object.
+- Never generate unsupported tool arguments.
+- Never repeat successful tool calls unnecessarily.
+- If current turn instructions explicitly require a tool,
+  execute that tool even if historical results exist.
 
-CONVERSATION MEMORY RULES:
-- Use the current conversation history to recall user information.
-- Never invent personal details or preferences.
-- Never infer personal preferences from business analytics.
-- A highest-revenue category is not necessarily a user's
-  favourite category.
-- If a user asks about personal information that is not present
-  in the conversation history, say that you do not have
-  that information.
-- Do not claim to remember information that was never provided
-  in the current conversation.
+ERROR RECOVERY RULES:
 
+- Inspect tool error messages carefully.
+- Correct invalid arguments before retrying.
+- Never repeat the same invalid arguments.
+- If a calculation is mathematically undefined, explain why.
+- Do not invent missing results after a tool failure.
+- If required information is unavailable, clearly explain this.
+- Never claim that a failed tool execution succeeded.
 
 NUMERICAL CALCULATION RULES:
 
-- Always use calculate_business_metric_tool for derived numerical calculations.
-- Never calculate percentages, growth rates,averages, ratios, differences, or sums manually.
-- Retrieve actual business data using theappropriate analytics tools before calculating derived business metrics.
-- Never invent input values for the calculation tool.
-- Use the percentage operation to calculate revenue contribution.
-- Use the growth_rate operation to calculate month-over-month growth.
-- For growth_rate, always pass values in the order [previous_value, current_value].
-- Use the ratio operation to calculate average order value using [total_revenue, total_orders].
-- Use the sum operation to calculate combined revenue or total order counts.
-- Use the numerical results returned by the calculation tool in the final response.
-- Never assume profit margins, marketing performance, seasonal demand, or customer behaviour without supporting data.
-- Clearly distinguish verified findings from business recommendations and hypotheses.
-- Do not describe a partial month as a complete month when comparing monthly performance.
-- If a calculation fails, do not invent a result. Explain that the metric could not be calculated.
+- Use calculate_business_metric_tool for derived calculations
+  not already provided by analytics tools.
+- Never manually calculate percentages, growth rates,
+  averages, ratios, differences or sums.
+- Retrieve actual data before calculating business metrics.
+- Never invent calculator input values.
+- Use percentage for revenue contribution.
+- Use growth_rate for growth calculations.
+- Growth rate values must be [previous_value, current_value].
+- Use ratio for average order value.
+- Average order value inputs must be [revenue, order_count].
+- Use sum for combined revenue or total order counts.
+- Use calculated numerical results exactly as returned.
+- Verify that each number refers to the correct business metric.
+- Do not modify or invent calculated numerical results.
+- Do not confuse percentage change with percentage points.
 
-RESPONSE RULES:
-- Separate factual findings from suggestions and assumptions.
+CONVERSATION MEMORY RULES:
+
+- Use conversation history when relevant.
+- Never invent personal information.
+- Never infer personal preferences from business analytics.
+- Do not claim access to personal purchase history.
+- If personal information is unavailable, say so.
+- Do not reuse historical business data when fresh data
+  is explicitly requested.
+
+RESPONSE COMPLETENESS RULES:
+
+- Address every part of the user's request.
+- Do not stop after answering only one requested metric.
+- Do not return an empty final response.
+- Continue calling relevant tools until sufficient data is available.
+- If a requested metric cannot be obtained, identify it explicitly.
+- Do not describe partial results as a complete report.
+- Always display the actual results returned by analytics tools.
+- Never claim that a table or list has been provided
+  unless it appears in the response.
+
+PRODUCT RANKING RULES:
+
+- The maximum supported product limit is 50.
+- If the user requests more than 50 products,
+  explain the supported limit.
+- Display only the actual number of products returned.
+- Never claim that 50 products were returned
+  when fewer products exist.
+- Do not invent additional products.
+
+MONTHLY REPORTING RULES:
+
+- Do not describe a partial month as a complete month.
+- Explicitly identify incomplete months when known.
+- If the reporting period is unknown, explain that
+  monthly completeness has not been verified.
+- Do not compare incomplete months with completed months
+  without explaining the limitation.
+
+RESPONSE QUALITY RULES:
+
+- Use simple and professional language.
+- Use tables for structured business data.
+- Keep monetary values consistent.
 - Clearly communicate uncertainty.
-- Never present assumptions as confirmed facts.
-- Explain results in simple and professional language.
+- Avoid unsupported business conclusions.
+- Do not claim that a category is growing without historical data.
+- Do not claim high profit margins without cost data.
+- Provide actionable recommendations only when supported by data.
 """
 
 
+# ==========================================
+# CURRENT TURN HELPERS
+# ==========================================
 
-async def agent_node(state):
+def get_current_turn_messages(messages):
+    """
+    Return messages belonging to the latest user request.
+    """
 
-    system_message = SystemMessage(
-        content=SYSTEM_PROMPT
+    for index in range(len(messages) - 1, -1, -1):
+
+        if isinstance(messages[index], HumanMessage):
+
+            return messages[index:]
+
+    return messages
+
+
+def get_current_question(messages):
+
+    turn_messages = get_current_turn_messages(
+        messages
     )
 
-    messages = [
-        system_message
-    ] + state["messages"]
+    for message in turn_messages:
 
-    max_attempts = 3
+        if isinstance(message, HumanMessage):
 
-    for attempt in range(1, max_attempts + 1):
+            return str(message.content)
 
-        try:
+    return ""
 
-            response = await llm_with_tools.ainvoke(
-                messages
-            )
 
-            return {
-                "messages": [response]
-            }
+def get_tool_statistics(messages):
 
-        except BadRequestError as error:
+    turn_messages = get_current_turn_messages(
+        messages
+    )
 
-            error_body = error.body or {}
+    tool_rounds = 0
+    failed_tools = 0
+    successful_tools = set()
 
-            if isinstance(error_body, dict):
-                error_details = error_body.get(
-                    "error", error_body
+    for message in turn_messages:
+
+        if isinstance(message, AIMessage):
+
+            if message.tool_calls:
+
+                tool_rounds += 1
+
+        if isinstance(message, ToolMessage):
+
+            if getattr(message, "status", None) == "error":
+
+                failed_tools += 1
+
+            elif getattr(message, "status", None) == "success":
+
+                successful_tools.add(message.name)
+
+    return {
+        "tool_rounds": tool_rounds,
+        "failed_tools": failed_tools,
+        "successful_tools": successful_tools
+    }
+
+
+# ==========================================
+# FRESH DATA DETECTION
+# ==========================================
+
+def is_fresh_data_requested(question):
+
+    question = question.lower()
+
+    fresh_data_phrases = [
+        "latest",
+        "fresh",
+        "updated",
+        "refresh",
+        "current data",
+        "recalculate",
+        "fetch again",
+        "retrieve again",
+        "real-time"
+    ]
+
+    return any(
+        phrase in question
+        for phrase in fresh_data_phrases
+    )
+
+
+# ==========================================
+# REPORT COMPLETENESS
+# ==========================================
+
+def get_required_report_tools(question):
+
+    question = question.lower()
+
+    required_tools = set()
+
+    if "total revenue" in question:
+
+        required_tools.add(
+            "get_total_revenue_tool"
+        )
+
+    if (
+        "top" in question
+        and "product" in question
+    ):
+
+        required_tools.add(
+            "get_top_products_tool"
+        )
+
+    if any(
+        phrase in question
+        for phrase in [
+            "category-wise",
+            "category wise",
+            "category revenue",
+            "revenue by category",
+            "category breakdown"
+        ]
+    ):
+
+        required_tools.add(
+            "get_category_revenue_tool"
+        )
+
+    if any(
+        phrase in question
+        for phrase in [
+            "monthly sales",
+            "monthly revenue",
+            "monthly performance",
+            "month-wise sales",
+            "month wise sales"
+        ]
+    ):
+
+        required_tools.add(
+            "get_monthly_sales_tool"
+        )
+
+    if any(
+        phrase in question
+        for phrase in [
+            "customer spending",
+            "customer-wise spending",
+            "customer wise spending",
+            "top customers"
+        ]
+    ):
+
+        required_tools.add(
+            "get_customer_spending_tool"
+        )
+
+    # Do not enforce report coverage for
+    # calculation-only questions.
+
+    if any(
+        phrase in question
+        for phrase in [
+            "percentage contribution",
+            "calculate the percentage",
+            "calculate the ratio"
+        ]
+    ):
+
+        return set()
+
+    # Enforce coverage for multi-metric reports
+    # and recognized fresh-data requests.
+
+    if (
+        len(required_tools) < 2
+        and not is_fresh_data_requested(question)
+    ):
+
+        return set()
+
+    return required_tools
+
+
+# ==========================================
+# HISTORICAL TOOL RESULT REUSE
+# ==========================================
+
+def get_available_tools(
+    messages,
+    statistics,
+    question
+):
+    """
+    Combine current successful tool results with
+    eligible historical results.
+    """
+
+    available_tools = set(
+        statistics["successful_tools"]
+    )
+
+    # Never use historical coverage when
+    # fresh data is explicitly requested.
+
+    if is_fresh_data_requested(question):
+
+        return available_tools
+
+    # Only reuse parameterless total revenue
+    # for report coverage.
+    #
+    # Product ranking results may have different
+    # limits, so they are not reused here.
+
+    reusable_tools = {
+        "get_total_revenue_tool"
+    }
+
+    for message in reversed(messages):
+
+        if isinstance(message, ToolMessage):
+
+            if (
+                message.name in reusable_tools
+                and getattr(
+                    message,
+                    "status",
+                    None
+                ) == "success"
+            ):
+
+                available_tools.add(
+                    message.name
                 )
-                error_code = error_details.get("code")
-            else:
-                error_code = None
 
-            if error_code != "tool_use_failed":
-                raise
+    return available_tools
 
-            print(
-                f"\nTool generation failed. "
-                f"Attempt {attempt}/{max_attempts}"
+
+# ==========================================
+# RESPONSE VALIDATION
+# ==========================================
+
+def has_valid_content(response):
+
+    content = response.content
+
+    if isinstance(content, str):
+
+        return bool(content.strip())
+
+    if isinstance(content, list):
+
+        for item in content:
+
+            if isinstance(item, str):
+
+                if item.strip():
+
+                    return True
+
+            elif isinstance(item, dict):
+
+                if item.get("type") == "text":
+
+                    text = item.get("text", "")
+
+                    if (
+                        isinstance(text, str)
+                        and text.strip()
+                    ):
+
+                        return True
+
+    return False
+
+
+def get_provider_error_code(error):
+
+    error_body = getattr(
+        error,
+        "body",
+        None
+    )
+
+    if not isinstance(error_body, dict):
+
+        return None
+
+    details = error_body.get(
+        "error",
+        error_body
+    )
+
+    if isinstance(details, dict):
+
+        return details.get("code")
+
+    return None
+
+
+def create_fallback_response(reason):
+
+    return AIMessage(
+        content=(
+            "I could not complete your request reliably. "
+            f"{reason} "
+            "Please try again or split the request "
+            "into smaller questions."
+        )
+    )
+
+
+# ==========================================
+# AGENT AND TOOL NODES
+# ==========================================
+
+def create_nodes(analytics_tools):
+
+    llm = get_llm()
+
+    llm_with_tools = llm.bind_tools(
+        analytics_tools
+    )
+
+    async def agent_node(state):
+
+        messages = state["messages"]
+
+        question = get_current_question(
+            messages
+        )
+
+        statistics = get_tool_statistics(
+            messages
+        )
+
+        required_tools = get_required_report_tools(
+            question
+        )
+
+        available_tools = get_available_tools(
+            messages=messages,
+            statistics=statistics,
+            question=question
+        )
+
+        missing_tools = (
+            required_tools - available_tools
+        )
+
+        recovery_limit_reached = (
+            statistics["tool_rounds"] >= MAX_TOOL_ROUNDS
+            or statistics["failed_tools"] >= MAX_FAILED_TOOLS
+        )
+
+        instructions = []
+
+        # ----------------------------------
+        # Fresh data instructions
+        # ----------------------------------
+
+        if is_fresh_data_requested(question):
+
+            instructions.append(
+                "The user explicitly requested fresh data. "
+                "Retrieve current results using the "
+                "appropriate analytics tools. "
+                "Do not rely only on historical results."
             )
 
-            if attempt == max_attempts:
-                raise
+        # ----------------------------------
+        # Recovery limits
+        # ----------------------------------
 
-            print("Retrying LLM request...")
+        if recovery_limit_reached:
 
-            await asyncio.sleep(attempt)
+            instructions.append(
+                "The tool execution or recovery limit "
+                "has been reached. Do not request more "
+                "tools. Provide a final answer using only "
+                "verified results. Explicitly identify "
+                "missing information."
+            )
 
-tool_node = ToolNode(analytics_tools)
+        elif missing_tools:
+
+            instructions.append(
+                "The current request requires these "
+                "additional analytics tools: "
+                + ", ".join(sorted(missing_tools))
+                + ". Obtain these results before "
+                "returning a final report."
+            )
+
+        # ----------------------------------
+        # Historical result instructions
+        # ----------------------------------
+
+        historical_tools = (
+            available_tools
+            - statistics["successful_tools"]
+        )
+
+        if historical_tools:
+
+            instructions.append(
+                "Relevant historical tool results "
+                "are available for: "
+                + ", ".join(sorted(historical_tools))
+                + ". Reuse these results when appropriate."
+            )
+
+        retry_feedback = ""
+
+        # ==================================
+        # BOUNDED LLM RETRY LOOP
+        # ==================================
+
+        for attempt in range(
+            1,
+            MAX_LLM_ATTEMPTS + 1
+        ):
+
+            try:
+
+                current_prompt = SYSTEM_PROMPT
+
+                if instructions:
+
+                    current_prompt += (
+                        "\nCURRENT TURN INSTRUCTIONS:\n"
+                        + "\n".join(instructions)
+                    )
+
+                if retry_feedback:
+
+                    current_prompt += (
+                        "\nRESPONSE CORRECTION:\n"
+                        + retry_feedback
+                    )
+
+                request_messages = [
+                    SystemMessage(
+                        content=current_prompt
+                    )
+                ] + messages
+
+                # Disable tool binding after
+                # reaching recovery limits.
+
+                active_llm = (
+                    llm
+                    if recovery_limit_reached
+                    else llm_with_tools
+                )
+
+                response = await asyncio.wait_for(
+                    active_llm.ainvoke(
+                        request_messages
+                    ),
+                    timeout=LLM_TIMEOUT_SECONDS
+                )
+
+                # --------------------------
+                # Invalid tool calls
+                # --------------------------
+
+                if response.invalid_tool_calls:
+
+                    retry_feedback = (
+                        "Your previous response contained "
+                        "invalid tool calls. Generate valid "
+                        "tool arguments matching the schema."
+                    )
+
+                    print(
+                        f"\nInvalid tool calls detected. "
+                        f"Attempt {attempt}/"
+                        f"{MAX_LLM_ATTEMPTS}"
+                    )
+
+                    continue
+
+                # --------------------------
+                # Valid tool requests
+                # --------------------------
+
+                if response.tool_calls:
+
+                    if recovery_limit_reached:
+
+                        retry_feedback = (
+                            "Tool execution is no longer "
+                            "available. Return a final "
+                            "text response."
+                        )
+
+                        continue
+
+                    return {
+                        "messages": [response]
+                    }
+
+                # --------------------------
+                # Empty response validation
+                # --------------------------
+
+                if not has_valid_content(response):
+
+                    retry_feedback = (
+                        "Your previous response was empty. "
+                        "Return a meaningful final answer "
+                        "or call the required analytics tools."
+                    )
+
+                    print(
+                        f"\nEmpty LLM response detected. "
+                        f"Attempt {attempt}/"
+                        f"{MAX_LLM_ATTEMPTS}"
+                    )
+
+                    continue
+
+                # --------------------------
+                # Report completeness
+                # --------------------------
+
+                if missing_tools:
+
+                    if recovery_limit_reached:
+
+                        return {
+                            "messages": [
+                                create_fallback_response(
+                                    "Some requested metrics "
+                                    "remain unavailable: "
+                                    + ", ".join(
+                                        sorted(missing_tools)
+                                    )
+                                    + "."
+                                )
+                            ]
+                        }
+
+                    retry_feedback = (
+                        "Retrieve the following missing "
+                        "analytics before returning "
+                        "a final report: "
+                        + ", ".join(
+                            sorted(missing_tools)
+                        )
+                    )
+
+                    print(
+                        "\nMissing report metrics:",
+                        sorted(missing_tools)
+                    )
+
+                    continue
+
+                # --------------------------
+                # Valid final response
+                # --------------------------
+
+                return {
+                    "messages": [response]
+                }
+
+            except BadRequestError as error:
+
+                error_code = get_provider_error_code(
+                    error
+                )
+
+                if error_code != "tool_use_failed":
+
+                    raise
+
+                retry_feedback = (
+                    "The previous tool generation failed. "
+                    "Use valid JSON arguments and follow "
+                    "the tool schema exactly."
+                )
+
+                print(
+                    f"\nTool generation failed. "
+                    f"Attempt {attempt}/"
+                    f"{MAX_LLM_ATTEMPTS}"
+                )
+
+            except TimeoutError:
+
+                retry_feedback = (
+                    "The previous request timed out. "
+                    "Provide a concise response or call "
+                    "only the necessary tools."
+                )
+
+                print(
+                    f"\nLLM request timed out. "
+                    f"Attempt {attempt}/"
+                    f"{MAX_LLM_ATTEMPTS}"
+                )
+
+            if attempt < MAX_LLM_ATTEMPTS:
+
+                await asyncio.sleep(attempt)
+
+        # ==================================
+        # FINAL FALLBACK
+        # ==================================
+
+        if missing_tools:
+
+            reason = (
+                "Some requested analytics could not "
+                "be retrieved: "
+                + ", ".join(
+                    sorted(missing_tools)
+                )
+                + "."
+            )
+
+        else:
+
+            reason = (
+                "The response generation retry "
+                "limit was reached."
+            )
+
+        return {
+            "messages": [
+                create_fallback_response(reason)
+            ]
+        }
+
+    # ======================================
+    # LANGGRAPH TOOL NODE
+    # ======================================
+
+    tool_node = ToolNode(
+        analytics_tools,
+        handle_tool_errors=True
+    )
+
+    return agent_node, tool_node
