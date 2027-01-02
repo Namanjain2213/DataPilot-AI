@@ -34,3 +34,6 @@ dist/
 
 # Streamlit secrets
 .streamlit/secrets.toml
+
+# Generated dashboard files
+outputs/

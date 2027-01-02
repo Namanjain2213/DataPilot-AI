@@ -80,22 +80,30 @@ ERROR RECOVERY RULES:
 
 NUMERICAL CALCULATION RULES:
 
-- Use calculate_business_metric_tool for derived calculations
-  not already provided by analytics tools.
-- Never manually calculate percentages, growth rates,
-  averages, ratios, differences or sums.
-- Retrieve actual data before calculating business metrics.
-- Never invent calculator input values.
-- Use percentage for revenue contribution.
-- Use growth_rate for growth calculations.
-- Growth rate values must be [previous_value, current_value].
-- Use ratio for average order value.
-- Average order value inputs must be [revenue, order_count].
-- Use sum for combined revenue or total order counts.
-- Use calculated numerical results exactly as returned.
-- Verify that each number refers to the correct business metric.
-- Do not modify or invent calculated numerical results.
-- Do not confuse percentage change with percentage points.
+- Prefer metrics calculated directly by SQL.
+- Do not recalculate metrics already returned by SQL.
+- Use get_business_summary_tool for overall average
+  order value, total orders, total customers and
+  combined top-N product revenue contribution.
+- Use get_category_revenue_tool for category revenue
+  and category revenue contribution.
+- Use get_top_products_tool for individual product
+  revenue and contribution.
+- Use get_monthly_sales_tool for monthly revenue,
+  monthly order counts, revenue growth and order growth.
+- Use get_sales_report_tool for comprehensive reports
+  involving multiple business metrics.
+- Pass the requested product limit to the report tool.
+- Use calculate_business_metric_tool only for
+  independent query results or user-provided numbers
+  when SQL does not already provide the requested metric.
+- Never invent numerical values.
+- Preserve SQL-calculated percentages exactly.
+- Null growth means undefined, not zero percent.
+- Always communicate the monthly reporting note
+  when presenting monthly performance or growth.
+- The top-products contribution in a sales report
+  corresponds to its requested product limit.
 
 CONVERSATION MEMORY RULES:
 
@@ -249,7 +257,124 @@ def is_fresh_data_requested(question):
 # REPORT COMPLETENESS
 # ==========================================
 
+
 def get_required_report_tools(question):
+
+    question = question.lower()
+
+    required_tools = set()
+
+    if "total revenue" in question:
+        required_tools.add(
+            "get_total_revenue_tool"
+        )
+
+    if "top" in question and "product" in question:
+        required_tools.add(
+            "get_top_products_tool"
+        )
+
+    if any(
+        phrase in question
+        for phrase in [
+            "category-wise",
+            "category wise",
+            "category revenue",
+            "revenue by category",
+            "category breakdown"
+        ]
+    ):
+        required_tools.add(
+            "get_category_revenue_tool"
+        )
+
+    if any(
+        phrase in question
+        for phrase in [
+            "monthly sales",
+            "monthly revenue",
+            "monthly performance",
+            "month-wise sales",
+            "month wise sales",
+            "month-over-month",
+            "monthly growth",
+            "order growth"
+        ]
+    ):
+        required_tools.add(
+            "get_monthly_sales_tool"
+        )
+
+    if any(
+        phrase in question
+        for phrase in [
+            "customer spending",
+            "customer-wise spending",
+            "customer wise spending",
+            "top customers"
+        ]
+    ):
+        required_tools.add(
+            "get_customer_spending_tool"
+        )
+
+    # SQL-derived metric requests.
+
+    if (
+        "contribution" in question
+        and "top" in question
+        and "product" in question
+    ):
+        return {
+            "get_business_summary_tool"
+        }
+
+    if (
+        "contribution" in question
+        and "category" in question
+        and len(required_tools) <= 1
+    ):
+        return {
+            "get_category_revenue_tool"
+        }
+
+    if any(
+        phrase in question
+        for phrase in [
+            "average order value",
+            "overall aov",
+            "business summary",
+            "total orders",
+            "total customers"
+        ]
+    ):
+        required_tools.add(
+            "get_business_summary_tool"
+        )
+
+    # A comprehensive report should use one MCP tool.
+
+    if any(
+        phrase in question
+        for phrase in [
+            "comprehensive report",
+            "comprehensive sales report",
+            "complete sales report",
+            "full sales report",
+            "business performance report"
+        ]
+    ):
+        return {
+            "get_sales_report_tool"
+        }
+
+    if len(required_tools) >= 2:
+        return {
+            "get_sales_report_tool"
+        }
+
+    return required_tools
+
 
     question = question.lower()
 
